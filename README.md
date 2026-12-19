@@ -4,6 +4,9 @@ Code for the *HFT for dummies* series: a market maker that quotes SOL-USD on
 [Bullet](https://app.bullet.xyz/trade?r=HFT4DUMMIES), priced off Binance's SOL
 perpetual future (perp). Each post is one change to this repo.
 
+Read the [web edition](https://www.bullet.xyz/blog/hft-for-dummies) (also
+available as raw `.md` and RSS).
+
 > Market making can lose money. The bot starts in **dry run**: no key, no
 > orders.
 
@@ -157,6 +160,14 @@ Details in each part's guide.
 | 4 | Our latency probe was timing DNS lookups | Know exactly what your tool measures |
 | 5 | A 3 s heartbeat timeout fired falsely on wifi | Timeouts trade false alarms against reaction time |
 | 6 | Order confirmations arrived before our own request returned | Without waiting, expect any order of events |
+
+## Bullet API, Data & Agent Docs
+
+- [Site index (`llms.txt`)](https://www.bullet.xyz/llms.txt)
+- Trading API: [`llms.txt`](https://tradingapi.bullet.xyz/llms.txt) · [OpenAPI spec](https://tradingapi.bullet.xyz/docs/rest/openapi.json)
+- Historical data: [manifest](https://data.bullet.xyz/v1/manifest.json) · [docs](https://tradingapi.bullet.xyz/docs/historical-data.md)
+- [Bullet Rust SDK](https://github.com/bulletxyz/bullet-rust-sdk)
+- [Benchmarks](https://www.bullet.xyz/benchmarks)
 
 ## License
 
