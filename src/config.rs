@@ -12,8 +12,8 @@ use serde::Deserialize;
 pub struct Config {
     /// "mainnet" or "testnet".
     pub network: String,
-    /// Talk to Bullet at this address instead of the network's public one,
-    /// e.g. a direct endpoint for whitelisted market makers (Part 10).
+    /// Talk to Bullet at this endpoint instead of the network's default URL,
+    /// e.g. `https://tradingapi-algo.bullet.xyz` (keeps the same auth domain).
     #[serde(default)]
     pub api_url: Option<String>,
     /// true: watch the market and log the quotes we *would* place. No key, no money.

@@ -11,11 +11,10 @@
 //! A delegate can place and cancel orders for the account, but can't
 //! withdraw. If it ever leaks, your funds stay put.
 
-use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use bullet_rust_sdk::codegen::types::Filter;
+use bullet_rust_sdk::codegen::types::PaginatedResponseUserTradeDataItem;
 use bullet_rust_sdk::types::{OrderUpdateData, OrderUpdateMessage};
 use bullet_rust_sdk::{
     Client, ClientOrderId, Keypair, ManagedWsConfig, MarketId, Network, NewOrderArgs, OrderIdKind,
@@ -23,7 +22,6 @@ use bullet_rust_sdk::{
     UnixTimestampMicros, UserActionDiscriminants, WsEvent,
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
 
 use crate::book::{BookEvent, BookKeeper};
 use crate::config::Config;
@@ -51,11 +49,8 @@ pub async fn connect(config: &Config, bus: Bus) -> Result<Bullet> {
     };
     let signer = keypair.as_ref().map(Keypair::address);
     let client = Client::builder()
-        .network(match &config.api_url {
-            // Same API, different front door (e.g. one that skips Cloudflare).
-            Some(url) => Network::Custom(url.clone()),
-            None => Network::from(config.network.as_str()),
-        })
+        .network(Network::from(config.network.as_str()))
+        .maybe_endpoint(config.api_url.clone())
         .maybe_keypair(keypair)
         .user_actions(vec![
             UserActionDiscriminants::CancelAndPlaceOrders,
@@ -66,13 +61,38 @@ pub async fn connect(config: &Config, bus: Bus) -> Result<Bullet> {
         .context("connecting to Bullet")?;
 
     let account = match signer {
-        Some(signer) => Some(trading_account(client.url(), &config.network, &signer).await?),
+        Some(signer) => {
+            let resolved = client
+                .resolve_account_address()
+                .await
+                .context("checking the key's delegation")?;
+            // Refuses a key that isn't a delegate: the bot never runs on a wallet's own key.
+            if resolved == signer {
+                bail!(
+                    "the key in your key file has address {signer}, and that address isn't a delegate.\n  \
+                     - Pasted from the Bullet app? Check you copied the PRIVATE key, not the address,\n    \
+                       and that network = \"{}\" matches where you created it.\n  \
+                     - Made it with keygen? Add it as a delegate here:\n    {}",
+                    config.network,
+                    delegate_link(&config.network, &signer)
+                );
+            }
+            tracing::info!(signer, account = resolved, "bullet: key is delegated");
+            Some(resolved)
+        }
         None => None,
     };
-    let market_id = client
-        .market_id(&config.symbol)
+    let info = client
+        .symbol_info_by_name(&config.symbol)
         .ok_or_else(|| anyhow!("Bullet has no market called {:?}", config.symbol))?;
-    let (tick, step, min_size) = market_rules(&client, &config.symbol).await?;
+    let market_id = info.market_id;
+    let tick = info
+        .tick_size
+        .ok_or_else(|| anyhow!("{} has no tick size", config.symbol))?;
+    let step = info
+        .step_size
+        .ok_or_else(|| anyhow!("{} has no size step", config.symbol))?;
+    let min_size = info.min_qty.unwrap_or(Decimal::ZERO);
     if config.order_size < min_size {
         bail!(
             "order_size {} is below {}'s minimum of {min_size}",
@@ -113,7 +133,12 @@ pub async fn connect(config: &Config, bus: Bus) -> Result<Bullet> {
             book.reset();
             Some(Event::Reconnecting)
         }
+        WsEvent::Reconnected | WsEvent::Lagged(_) => {
+            book.reset();
+            Some(Event::BookLost)
+        }
         WsEvent::Disconnected(why) => Some(Event::Disconnected(why)),
+        _ => None,
     })
     .await?;
 
@@ -131,8 +156,11 @@ pub async fn connect(config: &Config, bus: Bus) -> Result<Bullet> {
                     }
                     _ => None,
                 },
-                WsEvent::Reconnecting => Some(Event::Reconnecting),
+                WsEvent::Reconnecting | WsEvent::Reconnected | WsEvent::Lagged(_) => {
+                    Some(Event::Reconnecting)
+                }
                 WsEvent::Disconnected(why) => Some(Event::Disconnected(why)),
+                _ => None,
             },
         )
         .await?;
@@ -187,16 +215,20 @@ impl Bullet {
             .account
             .as_deref()
             .ok_or_else(|| anyhow!("no account in dry run"))?;
-        let body = reqwest::Client::new()
-            .get(format!("{}/fapi/v1/userTrades", self.client.url()))
-            .query(&[("address", account), ("symbol", &self.symbol)])
-            .query(&[("startTime", since_unix_us), ("limit", 1000)])
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        parse_user_trades(&body)
+        let page = self
+            .client
+            .user_trades(
+                Some(account),
+                None,
+                None,
+                Some(1000),
+                Some(i64::try_from(since_unix_us).context("start_time out of range")?),
+                Some(&self.symbol),
+            )
+            .await
+            .context("reading userTrades")?
+            .into_inner();
+        page.data.iter().map(fill_from_trade).collect()
     }
 
     /// Our position according to the exchange (positive = long).
@@ -241,32 +273,30 @@ fn new_order_args(o: &Order) -> Result<NewOrderArgs> {
 const DEAD_AFTER: Duration = Duration::from_secs(3);
 
 /// Open one websocket subscribed to `topic`, and send what `handle` makes of
-/// each message to `bus`. The SDK reconnects (and resubscribes) by itself.
+/// each message to `bus`. The SDK reconnects (and resubscribes) and sends
+/// heartbeat pings by itself.
 async fn spawn_socket(
     client: &Client,
     topic: Topic,
     bus: Bus,
     mut handle: impl FnMut(WsEvent) -> Option<Event> + Send + 'static,
 ) -> Result<()> {
-    let config = ManagedWsConfig::builder().idle_timeout(DEAD_AFTER).build();
-    let mut ws = client
+    let config = ManagedWsConfig::builder()
+        .idle_timeout(DEAD_AFTER)
+        .heartbeat_interval(Duration::from_secs(1))
+        .build();
+    let ws = client
         .connect_ws_managed()
         .config(config)
         .call()
         .await
         .context("opening Bullet websocket")?;
-    ws.subscribe(vec![topic], None).context("subscribing")?;
+    let (tx, mut rx) = ws.split();
+    tx.subscribe(vec![topic], None).context("subscribing")?;
     tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(1));
+        let _keep_tx = tx;
         loop {
-            let event = tokio::select! {
-                event = ws.recv() => event,
-                _ = ping.tick() => {
-                    let _ = ws.ping(None);
-                    continue;
-                }
-            };
-            let event = match event {
+            let event = match rx.recv().await {
                 Some(event) => handle(event),
                 None => Some(Event::Disconnected("websocket closed".into())),
             };
@@ -284,76 +314,24 @@ async fn spawn_socket(
     Ok(())
 }
 
-/// Tick size, size step and minimum size for `symbol`.
-async fn market_rules(client: &Client, symbol: &str) -> Result<(Decimal, Decimal, Decimal)> {
-    let info = client
-        .exchange_info()
-        .await
-        .context("reading market rules")?
-        .into_inner();
-    let market = info
-        .symbols
-        .iter()
-        .find(|s| s.symbol == symbol)
-        .ok_or_else(|| anyhow!("{symbol} is not listed"))?;
-    let (mut tick, mut step, mut min_size) = (None, None, Decimal::ZERO);
-    for filter in &market.filters {
-        match filter {
-            Filter::PriceFilter { tick_size, .. } => tick = Some(*tick_size),
-            Filter::LotSize {
-                step_size, min_qty, ..
-            } => {
-                step = Some(*step_size);
-                min_size = *min_qty;
-            }
-            _ => {}
-        }
-    }
-    Ok((
-        tick.ok_or_else(|| anyhow!("{symbol} has no tick size"))?,
-        step.ok_or_else(|| anyhow!("{symbol} has no size step"))?,
-        min_size,
-    ))
-}
-
-/// `GET /fapi/v1/userTrades` rows as [`Fill`]s. A row doesn't say whether the
-/// order is now finished, so these never clear a resting order; if one did
-/// finish, the next cancel for it fails and the bot pulls and requotes.
-fn parse_user_trades(body: &str) -> Result<Vec<Fill>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        id: u64,
-        client_order_id: Option<u64>,
-        side: String,
-        price: Decimal,
-        qty: Decimal,
-        commission: Decimal,
-    }
-    #[derive(Deserialize)]
-    struct Page {
-        data: Vec<Row>,
-    }
-    let page: Page = serde_json::from_str(body).context("reading userTrades")?;
-    page.data
-        .into_iter()
-        .map(|row| {
-            let side = match row.side.as_str() {
-                "BUY" => Side::Buy,
-                "SELL" => Side::Sell,
-                other => bail!("userTrades: unknown side {other:?}"),
-            };
-            Ok(Fill {
-                trade_id: row.id,
-                client_id: row.client_order_id,
-                side,
-                price: row.price,
-                size: row.qty,
-                fee: row.commission,
-                order_finished: false,
-            })
-        })
-        .collect()
+/// Convert a `GET /fapi/v1/userTrades` row into a [`Fill`]. A row doesn't say
+/// whether the order is now finished, so these never clear a resting order; if
+/// one did finish, the next cancel for it fails and the bot pulls and requotes.
+fn fill_from_trade(row: &PaginatedResponseUserTradeDataItem) -> Result<Fill> {
+    let side = match row.side.as_str() {
+        "BUY" => Side::Buy,
+        "SELL" => Side::Sell,
+        other => bail!("userTrades: unknown side {other:?}"),
+    };
+    Ok(Fill {
+        trade_id: row.id,
+        client_id: row.client_order_id,
+        side,
+        price: row.price,
+        size: row.qty,
+        fee: row.commission,
+        order_finished: false,
+    })
 }
 
 /// Turn one of our order updates into an [`Event`].
@@ -368,20 +346,13 @@ fn order_event(update: &OrderUpdateMessage, symbol: &str) -> Option<Event> {
                     return None;
                 }
             };
-            let (Ok(price), Ok(size)) = (
-                Decimal::from_str(&fill.last_filled_price),
-                Decimal::from_str(&fill.last_filled_qty),
-            ) else {
-                tracing::error!("bullet: unreadable fill {fill:?}, position may now be wrong");
-                return None;
-            };
             Some(Event::Fill(Fill {
                 trade_id: fill.trade_id,
                 client_id: fill.common.client_order_id,
                 side,
-                price,
-                size,
-                fee: Decimal::from_str(&fill.commission).unwrap_or_default(),
+                price: fill.last_filled_price,
+                size: fill.last_filled_qty,
+                fee: fill.commission,
                 order_finished: fill.common.status == "FILLED",
             }))
         }
@@ -403,35 +374,6 @@ fn order_event(update: &OrderUpdateMessage, symbol: &str) -> Option<Event> {
     }
 }
 
-/// The account a delegated key trades for. Refuses a key that isn't a delegate:
-/// the bot never runs on a wallet's own key.
-async fn trading_account(rest_url: &str, network: &str, signer: &str) -> Result<String> {
-    let http = reqwest::Client::new();
-    let resp = http
-        .get(format!("{rest_url}/api/v1/delegateOf"))
-        .query(&[("address", signer)])
-        .send()
-        .await
-        .context("checking the key's delegation")?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await?;
-    let account = match status {
-        200 => serde_json::from_str::<DelegateOf>(&body)?.parent,
-        // Not a delegate: the API says 404, live servers say 400 "... is not a delegate".
-        _ if status == 404 || (status == 400 && body.contains("is not a delegate")) => bail!(
-            "the key in your key file has address {signer}, and that address isn't a delegate.\n  \
-             - Pasted from the Bullet app? Check you copied the PRIVATE key, not the address,\n    \
-               and that network = \"{network}\" matches where you created it.\n  \
-             - Made it with keygen? Add it as a delegate here:\n    {}",
-            delegate_link(network, signer)
-        ),
-        _ => bail!("checking the delegation failed: HTTP {status}: {body}"),
-    };
-
-    tracing::info!(signer, account, "bullet: key is delegated");
-    Ok(account)
-}
-
 /// A link that opens the Bullet app's delegate page with this key filled in.
 pub fn delegate_link(network: &str, signer: &str) -> String {
     let host = if network == "testnet" {
@@ -442,19 +384,22 @@ pub fn delegate_link(network: &str, signer: &str) -> String {
     format!("{host}/delegate-accounts?delegate={signer}&name=hft-for-dummies")
 }
 
-#[derive(Deserialize)]
-struct DelegateOf {
-    parent: String,
-}
-
 #[cfg(test)]
 mod tests {
+    use bullet_rust_sdk::codegen::types::PaginatedResponseUserTrade;
+
     use super::*;
+
+    fn parse_user_trades(body: &str) -> Result<Vec<Fill>> {
+        let page: PaginatedResponseUserTrade =
+            serde_json::from_str(body).context("reading userTrades")?;
+        page.data.iter().map(fill_from_trade).collect()
+    }
 
     #[test]
     fn reads_fills_from_the_exchange_record() {
         // A real row from mainnet (the fill our websocket missed on 2026-10-29).
-        let body = r#"{"data":[{"symbol":"SOL-USD","id":23168826,"orderId":5599961285,"clientOrderId":1793276669648035,"side":"SELL","price":"100.52","qty":"0.05","quoteQty":"5.026","realizedPnl":"0","commission":"0","commissionAsset":"USDC","time":1793277010300319,"positionSide":"BOTH","buyer":false,"maker":true,"isDegen":false}]}"#;
+        let body = r#"{"data":[{"symbol":"SOL-USD","id":23168826,"orderId":5599961285,"clientOrderId":1793276669648035,"side":"SELL","price":"100.52","qty":"0.05","quoteQty":"5.026","realizedPnl":"0","commission":"0","commissionAsset":"USDC","time":1793277010300319,"positionSide":"BOTH","buyer":false,"maker":true,"isDegen":false,"address":"acct","txHash":"0xtx"}]}"#;
         let fills = parse_user_trades(body).unwrap();
         assert_eq!(fills.len(), 1);
         let f = &fills[0];
