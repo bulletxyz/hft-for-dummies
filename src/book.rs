@@ -10,7 +10,6 @@
 //! book means wrong prices, and that is worse than no book.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use bullet_rust_sdk::types::{DepthUpdate, MessageType, PriceLevel};
 use rust_decimal::Decimal;
@@ -65,15 +64,14 @@ pub struct BookKeeper {
 
 impl BookKeeper {
     pub fn on_message(&mut self, msg: &DepthUpdate) -> BookEvent {
-        let (Some(bids), Some(asks)) = (parse_levels(&msg.bids), parse_levels(&msg.asks)) else {
-            return self.lose_sync("unreadable price level");
-        };
+        let bids = msg.bids.iter().map(|PriceLevel(p, q)| (*p, *q));
+        let asks = msg.asks.iter().map(|PriceLevel(p, q)| (*p, *q));
 
         if matches!(msg.msg_type, MessageType::Snapshot) {
             // A snapshot replaces everything (and fixes a lost sync).
             let book = Book {
-                bids: bids.into_iter().collect(),
-                asks: asks.into_iter().collect(),
+                bids: bids.collect(),
+                asks: asks.collect(),
             };
             self.book = Some(book.clone());
             self.last_id = msg.last_update_id;
@@ -87,13 +85,18 @@ impl BookKeeper {
         if msg.prev_update_id != self.last_id {
             return self.lose_sync("missed a message");
         }
-        for (side, changes) in [(&mut book.bids, bids), (&mut book.asks, asks)] {
-            for (price, size) in changes {
-                if size.is_zero() {
-                    side.remove(&price);
-                } else {
-                    side.insert(price, size);
-                }
+        for (price, size) in bids {
+            if size.is_zero() {
+                book.bids.remove(&price);
+            } else {
+                book.bids.insert(price, size);
+            }
+        }
+        for (price, size) in asks {
+            if size.is_zero() {
+                book.asks.remove(&price);
+            } else {
+                book.asks.insert(price, size);
             }
         }
         self.last_id = msg.last_update_id;
@@ -113,19 +116,6 @@ impl BookKeeper {
             BookEvent::None
         }
     }
-}
-
-/// `None` if any level fails to parse: half a book is a wrong book.
-fn parse_levels(levels: &[PriceLevel]) -> Option<Vec<(Decimal, Decimal)>> {
-    levels
-        .iter()
-        .map(|PriceLevel(price, size)| {
-            Some((
-                Decimal::from_str(price).ok()?,
-                Decimal::from_str(size).ok()?,
-            ))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -226,12 +216,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_level_drops_the_book() {
-        let mut keeper = BookKeeper::default();
-        keeper.on_message(&snapshot(1));
-        assert!(matches!(
-            keeper.on_message(&msg("u", 2, 1, &[("oops", "1")], &[])),
-            BookEvent::Lost
-        ));
+    fn an_unreadable_level_is_rejected_at_deserialize() {
+        let bad = serde_json::json!({
+            "e": "depthUpdate", "E": 1, "T": 1, "s": "SOL-USD",
+            "U": 2, "u": 2, "pu": 1, "b": [["oops", "1"]], "a": [], "mt": "u",
+        });
+        assert!(serde_json::from_value::<DepthUpdate>(bad).is_err());
     }
 }
